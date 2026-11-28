@@ -74,6 +74,10 @@ typedef struct {
      * nothing; a pure triangle loses ~1% by construction. Use THIS for any
      * voltage the user reads; keep `pp` for validity thresholds. */
     uint8_t  pp_robust;
+    /* The trimmed extremes pp_robust is the span of: lowest and highest ADC
+     * code left after the 0.5% trim. For DC-referenced Max/Min readouts. */
+    uint8_t  lo_robust;
+    uint8_t  hi_robust;
     float    mean;          /* DC level                                      */
     float    ac_rms;        /* RMS about the mean (mean removed)             */
 

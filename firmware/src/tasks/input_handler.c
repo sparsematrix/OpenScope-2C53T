@@ -224,6 +224,8 @@ volatile bool scope_hpos_focus = false;
 /* MOVE's fourth stage, offered only while a mask exists: UP/DOWN = vertical
  * tolerance, LEFT/RIGHT = horizontal, SELECT = stop-on-fail. */
 volatile bool scope_mask_focus = false;
+volatile uint8_t scope_stat_slot = SCOPE_STAT_VRMS;
+volatile uint8_t scope_zero_request = 0;
 
 /* Helper: show popup and send redraw */
 static void popup_and_redraw(QueueHandle_t q, const char *text)
@@ -530,6 +532,15 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
         if (current_mode == MODE_MULTIMETER) {
             meter_toggle_debug_overlay();
             send_cmd(dq, cmd);
+        } else if (current_mode == MODE_OSCILLOSCOPE) {
+            /* SAVE has no screenshot store to drive (see below), so in the
+             * scope it cycles the DC statistics slot. */
+            static const char *const stat_pop[SCOPE_STAT_COUNT] = {
+                "Stat: Vrms", "Stat: Max", "Stat: Avg", "Stat: Min",
+                "Ground, then OK"
+            };
+            scope_stat_slot = (uint8_t)((scope_stat_slot + 1u) % SCOPE_STAT_COUNT);
+            popup_and_redraw(dq, stat_pop[scope_stat_slot]);
         } else {
             /* There is no on-device screenshot store: src/util/screenshot.c has
              * no caller, and writing the stock FAT volume is not implemented.
@@ -1036,7 +1047,17 @@ uint8_t input_handle_button(button_id_t button, QueueHandle_t dq)
             cmd = DCMD_DRAW_METER;
             send_cmd(dq, cmd);
         } else if (current_mode == MODE_OSCILLOSCOPE) {
-            if (scope_mask_hold_active()) {
+            if (scope_stat_slot == SCOPE_STAT_ZERO) {
+                /* Zero step of the DC statistics slot: every channel whose
+                 * trace is flat (grounded) has its level recorded as 0 V; a
+                 * channel carrying a signal keeps its zero. Not tied to the
+                 * active channel, because selecting one with CH1/CH2 also
+                 * cycles its coupling, which would invalidate the zero. Then
+                 * show Avg (reads ~0 while grounded, confirming it took). */
+                scope_zero_request = 3u;       /* both; flat traces only */
+                scope_stat_slot = SCOPE_STAT_AVG;
+                scope_show_popup("Zeroing...");
+            } else if (scope_mask_hold_active()) {
                 /* A mask failure is being held (stop-on-fail): OK resumes
                  * testing rather than toggling RUN/STOP, which would leave
                  * the acquisition frozen behind a STOP the user never set. */

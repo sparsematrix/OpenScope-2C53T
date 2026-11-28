@@ -161,6 +161,21 @@ extern volatile bool scope_trig_level_focus;
 extern volatile bool scope_hpos_focus;
 /* MOVE's fourth stage (mask tolerance), only while a mask exists. */
 extern volatile bool scope_mask_focus;
+
+/* DC statistics slot (SAVE cycles it in the scope time view). The Vrms badge
+ * (CH1) and the CH2pp badge show the selected statistic instead. Max/Avg/Min
+ * are volts RELATIVE TO A CAPTURED ZERO: the firmware has no absolute 0 V
+ * reference, so the user grounds the probe and presses OK in the ZERO step. */
+#define SCOPE_STAT_VRMS   0u
+#define SCOPE_STAT_MAX    1u
+#define SCOPE_STAT_AVG    2u
+#define SCOPE_STAT_MIN    3u
+#define SCOPE_STAT_ZERO   4u
+#define SCOPE_STAT_COUNT  5u
+extern volatile uint8_t scope_stat_slot;
+/* bit0 = CH1, bit1 = CH2: set by the input task, consumed by the display
+ * task at the next badge draw (it owns the capture buffers' readers). */
+extern volatile uint8_t scope_zero_request;
 /* Post a button press into the input queue (shell `btn`). */
 bool input_inject_button(button_id_t b);
 

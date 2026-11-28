@@ -315,6 +315,17 @@ static int battery(measure_fn f)
     f(buf, N, &m);
     bad += chk("impulses: raw pp inflated to 255", m.pp == 255);
     bad += chk("impulses: pp_robust holds at 80", m.pp_robust == 80);
+    /* The trimmed extremes behind the DC Max/Min readouts: they ARE the two
+     * levels of the square (the impulses are trimmed away), and their span
+     * is pp_robust by definition. */
+    bad += chk("impulses: lo_robust is the low level", m.lo_robust == 88);
+    bad += chk("impulses: hi_robust is the high level", m.hi_robust == 168);
+    bad += chk("impulses: hi_robust - lo_robust == pp_robust",
+               (uint8_t)(m.hi_robust - m.lo_robust) == m.pp_robust);
+    gen_square(buf, N, 25, 50.0f, 88, 168);
+    f(buf, N, &m);
+    bad += chk("clean square: robust extremes equal raw extremes",
+               m.lo_robust == m.min && m.hi_robust == m.max);
 
     /* --- Case 7: degenerate inputs are refused, not guessed ----------- */
     f(NULL, N, &m);

@@ -467,6 +467,161 @@ static void fmt_volts(char *b, size_t n, float v)
         snprintf(b, n, "%u.%02uV", mv / 1000u, (mv % 1000u) / 10u);
 }
 
+/* Signed volts, for the zero-referenced DC statistics. */
+static void fmt_volts_signed(char *b, size_t n, float v)
+{
+    const char *sg = "";
+    if (v < 0.0f) { v = -v; sg = "-"; }
+    unsigned mv = (unsigned)(v * 1000.0f + 0.5f);
+    if (mv == 0u) sg = "";
+    if (mv < 1000u)
+        snprintf(b, n, "%s%umV", sg, mv);
+    else
+        snprintf(b, n, "%s%u.%02uV", sg, mv / 1000u, (mv % 1000u) / 10u);
+}
+
+/*
+ * Captured zero per channel (DC statistics slot, see ui.h).
+ *
+ * The ADC code that means 0 V depends on the offset DAC and the range, and
+ * nothing in this firmware knows it absolutely, so it is CAPTURED: the mean
+ * of a record taken with the probe grounded. It is trusted only while
+ * everything that moves the baseline is unchanged -- range, coupling relay
+ * and the offset DAC code (X-Y's auto-centre servo and the shell move it).
+ * Anything else shows "zero?" rather than a number against a stale zero.
+ */
+typedef struct {
+    bool     valid;
+    float    code;
+    uint8_t  vdiv_idx;
+    uint8_t  coupling;
+    uint16_t dac;
+    /* Averaging in progress. One record's mean wanders by a good fraction of
+     * a count on a noisy front end, so the zero is the mean of several; and
+     * pressing OK itself couples a burst of spikes into the input (bench
+     * 2026-11-15), so the first records are skipped and any record that is
+     * not flat is ignored rather than ending the attempt. The settings the
+     * attempt started under are held in p_* until it completes, so a channel
+     * that never goes flat (it carries a signal) keeps the zero it had. */
+    uint8_t  pending;     /* flat records still wanted; 0 = idle */
+    uint8_t  settle;      /* records still to skip after the key press */
+    uint8_t  tries;       /* records left before giving up */
+    uint8_t  n;
+    float    acc;
+    uint8_t  p_vdiv_idx;
+    uint8_t  p_coupling;
+    uint16_t p_dac;
+} scope_zero_t;
+#define ZERO_AVG_RECORDS     8u
+#define ZERO_SETTLE_RECORDS  3u
+#define ZERO_MAX_TRIES       28u
+/* A record counts toward the zero only if its trace is FLAT. */
+#define ZERO_FLAT_PP         10u
+static scope_zero_t g_zero[2];
+
+static uint16_t zero_dac_now(uint8_t ch)
+{
+    return (ch == 0u) ? scope_trigger_dac_last() : scope_trigger_ch2_last();
+}
+
+static bool zero_usable(uint8_t ch, const channel_state_t *c)
+{
+    const scope_zero_t *z = &g_zero[ch];
+    return z->valid && z->vdiv_idx == c->vdiv_idx &&
+           z->coupling == (uint8_t)c->coupling && z->dac == zero_dac_now(ch);
+}
+
+static void zero_begin(uint8_t ch, const channel_state_t *c)
+{
+    scope_zero_t *z = &g_zero[ch];
+    z->p_vdiv_idx = c->vdiv_idx;
+    z->p_coupling = (uint8_t)c->coupling;
+    z->p_dac      = zero_dac_now(ch);
+    z->pending    = ZERO_AVG_RECORDS;
+    z->settle     = ZERO_SETTLE_RECORDS;
+    z->tries      = ZERO_MAX_TRIES;
+    z->n          = 0u;
+    z->acc        = 0.0f;
+}
+
+static void zero_finish(scope_zero_t *z)
+{
+    if (z->n != 0u) {
+        z->code     = z->acc / (float)z->n;
+        z->vdiv_idx = z->p_vdiv_idx;
+        z->coupling = z->p_coupling;
+        z->dac      = z->p_dac;
+        z->valid    = true;
+    }
+    z->pending = 0u;
+}
+
+/* Fold one record into an in-progress zero. Abandoned (old zero kept) if
+ * anything that moves the baseline changed, or no flat records turn up. A
+ * stopped scope has only the one record, so it finishes on that. */
+static void zero_step(uint8_t ch, const channel_state_t *c,
+                      const scope_measure_t *m, bool running)
+{
+    scope_zero_t *z = &g_zero[ch];
+    if (z->pending == 0u) return;
+    if (z->p_vdiv_idx != c->vdiv_idx || z->p_coupling != (uint8_t)c->coupling ||
+        z->p_dac != zero_dac_now(ch)) {
+        z->pending = 0u;
+        return;
+    }
+    const bool flat = (m->pp_robust <= ZERO_FLAT_PP);
+    if (!running) {
+        if (flat) { z->acc += m->mean; z->n++; }
+        zero_finish(z);
+        return;
+    }
+    if (z->settle != 0u) { z->settle--; return; }
+    if (flat) {
+        z->acc += m->mean;
+        z->n++;
+        z->pending--;
+        if (z->pending == 0u) { zero_finish(z); return; }
+    }
+    if (z->tries != 0u) z->tries--;
+    if (z->tries == 0u) {
+        /* Accept a short average if at least half arrived; else give up. */
+        if (z->n < ZERO_AVG_RECORDS / 2u) z->n = 0u;
+        zero_finish(z);
+    }
+}
+
+/* One zero-referenced statistic badge. `k` = volts per count (0 = range has
+ * no calibration, so there is nothing honest to print in volts). */
+static void draw_dc_stat_badge(uint16_t x, uint16_t y, const char *label,
+                               uint8_t ch, const channel_state_t *c,
+                               bool have, const scope_measure_t *m, float k,
+                               uint8_t stat, uint16_t color, uint16_t na,
+                               const theme_t *th)
+{
+    char buf[16];
+    if (stat == SCOPE_STAT_ZERO) {
+        draw_one_badge(x, y, label, "OK=set", na, th);
+        return;
+    }
+    if (!have || k <= 0.0f) {
+        draw_one_badge(x, y, label, MEAS_NA, na, th);
+        return;
+    }
+    if (g_zero[ch].pending != 0u) {
+        draw_one_badge(x, y, label, "zeroing", na, th);
+        return;
+    }
+    if (!zero_usable(ch, c)) {
+        draw_one_badge(x, y, label, "zero?", na, th);
+        return;
+    }
+    float lvl = m->mean;
+    if (stat == SCOPE_STAT_MAX)      lvl = (float)m->hi_robust;
+    else if (stat == SCOPE_STAT_MIN) lvl = (float)m->lo_robust;
+    fmt_volts_signed(buf, sizeof(buf), (lvl - g_zero[ch].code) * k);
+    draw_one_badge(x, y, label, buf, color, th);
+}
+
 /*
  * Vertical calibration now lives in scope_cal.c, per CHANNEL as well as per
  * range, because the two channels have different frontends and measure
@@ -634,6 +789,21 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
                        measure_live_channel(fpga_get_ch2_buf(), &m2);
     const uint16_t na = th->text_secondary;   /* dim: nothing to report */
 
+    /* Zero capture requested by the input task (OK in the ZERO step). Done
+     * here because this task is the one already holding a coherent
+     * measurement of the record. A request with no live data is dropped. */
+    {
+        const uint8_t zr = scope_zero_request;
+        if (zr != 0u) {
+            if ((zr & 1u) && have1) zero_begin(0u, &ss->ch1);
+            if ((zr & 2u) && have2) zero_begin(1u, &ss->ch2);
+            scope_zero_request = 0u;
+        }
+        if (have1) zero_step(0u, &ss->ch1, &m1, ss->running);
+        if (have2) zero_step(1u, &ss->ch2, &m2, ss->running);
+    }
+    const uint8_t stat = scope_stat_slot;
+
     /* ── Row 1 — CH1 ─────────────────────────────────────────────── */
     uint16_t x = 2;
     uint16_t y1 = BADGE_ROW_Y;
@@ -721,7 +891,12 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     }
     x += BADGE_W + 2;
 
-    if (have1) {
+    if (stat != SCOPE_STAT_VRMS) {
+        static const char *const l1[SCOPE_STAT_COUNT] =
+            { "Vrms", "Max", "Avg", "Min", "Zero" };
+        draw_dc_stat_badge(x, y1, l1[stat], 0u, &ss->ch1, have1, &m1, k1,
+                           stat, th->ch1, na, th);
+    } else if (have1) {
         if (k1 > 0.0f) fmt_volts(buf, sizeof(buf), m1.ac_rms * k1);
         else           fmt_counts(buf, sizeof(buf), (unsigned)(m1.ac_rms + 0.5f));
         draw_one_badge(x, y1, "Vrms", buf, th->ch1, th);
@@ -766,7 +941,14 @@ static void draw_measurement_badges(const scope_state_t *ss, const theme_t *th)
     }
     x += BADGE_W + 2;
 
-    if (have2) {
+    if (stat != SCOPE_STAT_VRMS) {
+        static const char *const l2[SCOPE_STAT_COUNT] =
+            { "CH2pp", "CH2mx", "CH2av", "CH2mn", "CH2z" };
+        const float k2s = have2
+            ? scope_cal_volts_per_count(2u, ss->ch2.vdiv_idx) : 0.0f;
+        draw_dc_stat_badge(x, y2, l2[stat], 1u, &ss->ch2, have2, &m2, k2s,
+                           stat, th->ch2, na, th);
+    } else if (have2) {
         const float k2 = scope_cal_volts_per_count(2u, ss->ch2.vdiv_idx);
         if (k2 > 0.0f) fmt_volts(buf, sizeof(buf), (float)m2.pp_robust * k2);
         else           fmt_counts(buf, sizeof(buf), m2.pp_robust);

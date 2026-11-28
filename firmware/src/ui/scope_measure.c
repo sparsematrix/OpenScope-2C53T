@@ -74,6 +74,8 @@ void scope_measure_record(const uint8_t *samples, uint16_t n,
         out->pp_robust = (uint8_t)(hi - lo);
         rob_lo = (uint8_t)lo;
         rob_hi = (uint8_t)hi;
+        out->lo_robust = rob_lo;
+        out->hi_robust = rob_hi;
     }
 
     /* Variance about the mean, computed as E[x^2] - E[x]^2 in integer form
